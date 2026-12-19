@@ -1,0 +1,808 @@
+"use strict";
+window.CompanionHostOptionsPage = (() => {
+  const errors = {
+    bridge_unavailable: "页面连接尚未就绪，请稍后重试。",
+    bridge_timeout: "插件暂时没有响应，请稍后重试。",
+    dashboard_identity_required: "请登录 AstrBot Dashboard 后再修改插件设置。",
+    staging_not_initialized: "先在「账号与会话」完成 V2 初始化，再修改这些设置。",
+    host_options_conflict: "设置已在别处更新。请重新读取后再编辑。",
+    host_options_invalid: "设置值不符合范围要求，请检查后重试。",
+    host_options_save_unavailable: "当前 AstrBot 环境不支持从页面保存插件设置。",
+    host_options_save_failed: "设置未能写入，请检查插件配置权限。",
+    host_options_unavailable: "插件设置暂时不可读取。",
+  };
+  const state = {voice: null, poke: null, qqPreReplyReaction: null, qqEmojiReact: null, forwardIntake: null, forwardBounds: {},
+    groupToolBudget: null, groupToolBudgetBounds: {max_steps: 256},
+    editTokens: {}, applyModes: {}, loading: false,
+    error: "", notices: {}, roots: [], generation: 0, saving: ""};
+  let listeners = [];
+  let onStatus = null;
+
+  const esc = value => String(value ?? "").replace(/[&<>"']/g,
+    ch => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[ch]));
+  const percent = value => Math.round(Number(value || 0) * 100);
+  const unwrap = response => {
+    const wrapped = ["ok", "error"].includes(response?.status) && response?.data !== undefined ? response
+      : ["ok", "error"].includes(response?.data?.status) && response?.data?.data !== undefined ? response.data : null;
+    if (wrapped?.status === "error") {
+      const code = wrapped.data?.code || (/^[a-z][a-z0-9_]{2,60}$/.test(wrapped.message || "")
+        ? wrapped.message : "host_options_unavailable");
+      const error = new Error(errors[code] || errors.host_options_unavailable);
+      error.code = code;
+      throw error;
+    }
+    const value = wrapped ? wrapped.data : response;
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(errors.host_options_unavailable);
+    return value;
+  };
+  async function api(method, endpoint, body) {
+    const product = window.CompanionProduct;
+    const bridge = product?.bridgeNow?.() || (product?.bridgeFor ? await product.bridgeFor() : window.AstrBotPluginPage);
+    if (!bridge?.apiGet || !bridge?.apiPost) {
+      const error = new Error(errors.bridge_unavailable);error.code = "bridge_unavailable";throw error;
+    }
+    let timer;
+    try {
+      const call = method === "GET" ? bridge.apiGet(endpoint) : bridge.apiPost(endpoint, body);
+      const response = await Promise.race([call, new Promise((_, reject) => {
+        timer = setTimeout(() => {const error = new Error(errors.bridge_timeout);error.code = "bridge_timeout";reject(error);}, 15000);
+      })]);
+      return unwrap(response);
+    } finally { clearTimeout(timer); }
+  }
+
+  function messageMarkup(group) {
+    const notice = state.notices[group] || "";
+    return `<p class="host-options-message" role="status" data-host-options-message ${notice ? "" : "hidden"}>${esc(notice)}</p>`;
+  }
+
+  function renderVoice() {
+    const value = state.voice;
+    if (state.loading && !value) return '<p class="host-options-empty" role="status">正在读取语音默认值…</p>';
+    if (!value) return `<div class="host-options-empty" role="status"><p>${esc(state.error || "语音设置暂时不可用。")}</p>
+      <button type="button" class="button small" data-host-reload>重新读取</button></div>`;
+    const base = percent(value.probability);
+    const override = (field, title, help) => {
+      const inherited = Number(value[field]) < 0;
+      const own = inherited ? base : percent(value[field]);
+      return `<div class="host-options-row" data-override-row="${field}">
+        <div class="host-options-copy"><strong>${title}</strong><small>${help}</small></div>
+        <div class="host-options-control">
+          <label class="host-options-inherit"><input type="checkbox" name="${field}_inherit" data-inherit-field="${field}"
+            data-wb-field="${field}" ${inherited ? "checked" : ""}>继承基础概率（${base}%）</label>
+          <label class="host-options-percent" data-value-field="${field}" ${inherited ? "hidden" : ""}>
+            <input type="number" name="${field}" min="0" max="100" step="1" inputmode="numeric"
+              data-wb-field="${field}" value="${own}" ${inherited ? "disabled" : ""}>
+            <span>%</span>
+          </label>
+        </div>
+      </div>`;
+    };
+    const voiceOpenAttr = window.CompanionCollapsibleState?.openAttr?.("host-options.voice-global", false) || "";
+    return `<details class="host-options-panel voice-global" data-collapsible-id="host-options.voice-global" aria-label="全局语音默认值"${voiceOpenAttr}>
+      <summary class="voice-global-summary">
+        <span class="voice-global-title"><strong>全局语音默认值</strong>
+          <small>所有对象共用；保存后需重载陪伴插件才会应用到新回复。</small></span>
+        <span class="voice-global-state${value.enabled ? " is-on" : " is-off"}">${value.enabled
+          ? `总开关已开启 · 基础概率 ${base}%` : "总开关已关闭"}</span>
+      </summary>
+      <div class="voice-global-body">
+      <nav class="host-options-jumps" aria-label="语音的其他配置位置">
+        <a class="button small" href="#manage/models/voice">发音人与音色 · 模型与连接</a>
+        <a class="button small" href="#manage/models/voice">试听与语种 · 同上（语音配置）</a>
+        <a class="button small" href="#manage/expression/text">分段与发送位置 · 表达 / 文本</a>
+      </nav>
+      ${!value.enabled ? '<p class="host-options-warning" role="note">语音总开关关闭时，本页窗口设置开启也不会合成。</p>' : ""}
+      <form data-host-form="voice" novalidate>
+        <div class="host-options-row"><div class="host-options-copy"><strong>允许语音回复</strong>
+          <small>全局总开关。对象的「启用语音」也需要打开。</small></div>
+          <label class="host-options-switch"><input type="checkbox" role="switch" name="enabled" data-wb-field="enabled" ${value.enabled ? "checked" : ""}>
+            <span>${value.enabled ? "已开启" : "已关闭"}</span></label></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>普通回复自主唱歌</strong>
+          <small>须通过本轮语音准入，只支持已选的 Fish Audio Drama 3。请保持 AstrBot 与本会话的 TTS 开启，并在 AstrBot 将该会话所用预设的自动转语音概率设为 0；此处不会修改 AstrBot 设置。替代使用时请关闭独立的 SingSing 插件。</small></div>
+          <label class="host-options-switch"><input type="checkbox" role="switch" name="singsing_enabled" data-wb-field="singsing_enabled" ${value.singsing_enabled ? "checked" : ""}>
+            <span>${value.singsing_enabled ? "已开启" : "已关闭"}</span></label></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>基础触发概率</strong>
+          <small>私聊或群聊没有覆盖值时使用。</small></div>
+          <label class="host-options-percent"><input type="number" name="probability" min="0" max="100" step="1"
+            inputmode="numeric" data-wb-field="probability" value="${base}"><span>%</span></label></div>
+        ${override("private_probability", "私聊默认概率", "仅作为未单独设置的私聊对象默认值。")}
+        ${override("group_probability", "群聊默认概率", "仅作为未单独设置的群聊对象默认值。")}
+        <footer class="host-options-footer">${messageMarkup("voice")}
+          <button type="submit" class="button small primary" ${state.saving === "voice" ? "disabled" : ""}>${state.saving === "voice" ? "正在保存…" : "保存语音默认值"}</button>
+        </footer>
+      </form>
+      </div>
+    </details>`;
+  }
+
+  const POKE_RESPONSE_MODE_OPTIONS = [
+    ["independent", "独立判定回复与回戳"],
+    ["weighted_pool", "权重随机池"],
+    ["after_reply_legacy", "仅回复后再回戳"],
+  ];
+  const POKE_DECISION_ENGINE_OPTIONS = [
+    ["auto_jev", "自动优先 Laya JEV"],
+    ["llm", "轻量 LLM 辅助"],
+    ["rules_only", "仅概率规则"],
+  ];
+  const SUPER_POKE_TRIGGER_MODE_OPTIONS = [
+    ["laya_semantic", "Laya 语义识别（推荐）"],
+    ["hybrid", "语义 + 概率混合"],
+    ["probability", "仅固定概率"],
+  ];
+  const activePokeFields = [
+    ["tool_max_times", "主动单次最大连戳", 1, 5, "下"],
+    ["tool_rate_limit_per_min", "主动每分钟限频", 0, 60, "次/分"],
+    ["poke_pacing_min_ms", "连戳最小节拍", 100, 2000, "毫秒"],
+    ["poke_pacing_max_ms", "连戳最大节拍", 100, 3000, "毫秒"],
+  ];
+
+  function renderSelectOptions(options, current) {
+    return options.map(([val, label]) =>
+      `<option value="${esc(val)}" ${current === val ? "selected" : ""}>${esc(label)}</option>`
+    ).join("");
+  }
+
+  const eggFields = [
+    ["super_poke_probability", "彩蛋触发概率", 0, 100, "%"],
+    ["super_poke_times", "彩蛋回戳总次数", 2, 5, "下"],
+    ["super_poke_cooldown_seconds", "同一人彩蛋间隔", 0, 86400, "秒"],
+  ];
+
+  function renderEggControls(values) {
+    const fields = eggFields.filter(([key]) => Number.isFinite(values[key]));
+    if (!fields.length) return "";
+    return `<section class="host-options-subblock" role="group" aria-label="收到戳一戳 · 五连戳彩蛋参数">
+      <div class="host-options-subhead"><strong>收到戳一戳 · 彩蛋参数</strong><small>控制彩蛋触发概率、回戳次数与单人冷却间隔</small></div>
+      <div class="host-options-metrics-grid">${fields.map(([key, label, low, high, unit]) => {
+        const decimal = unit === "%";
+        const shown = decimal ? Number((values[key] * 100).toFixed(8)) : values[key];
+        return `<label class="host-options-metric-field">
+          <strong>${label}</strong>
+          <span class="host-options-unit-input">
+            <input class="host-options-number" type="number" name="${key}" min="${low}" max="${high}"
+              inputmode="${decimal ? "decimal" : "numeric"}" step="${decimal ? "any" : "1"}" value="${shown}"
+              data-wb-field="${key}" data-search-key="poke.${key}">
+            <span class="host-options-unit">${unit}</span>
+          </span>
+        </label>`;
+      }).join("")}</div>
+    </section>`;
+  }
+
+  function renderActivePokeControls(values) {
+    const fields = activePokeFields.filter(([key]) => Number.isFinite(values[key]));
+    if (!fields.length) return "";
+    return `<section class="host-options-subblock" role="group" aria-label="主动戳对方 · 连戳与手指节拍参数">
+      <div class="host-options-subhead"><strong>主动戳对方 · 连戳与节拍</strong><small>控制单次连戳上限、限频与连戳最小 / 最大节奏间隔</small></div>
+      <div class="host-options-metrics-grid is-two-col">${fields.map(([key, label, low, high, unit]) => `<label class="host-options-metric-field">
+          <strong>${label}</strong>
+          <span class="host-options-unit-input">
+            <input class="host-options-number" type="number" name="${key}" min="${low}" max="${high}"
+              inputmode="numeric" step="1" value="${values[key]}"
+              data-wb-field="${key}" data-search-key="poke.${key}">
+            <span class="host-options-unit">${unit}</span>
+          </span>
+        </label>`).join("")}</div>
+    </section>`;
+  }
+
+  function pokeHint(value) {
+    const seconds = Number(value.super_poke_cooldown_seconds ?? 300);
+    const interval = seconds % 60 ? seconds + " 秒" : seconds / 60 + " 分钟";
+    const chance = Number(((value.super_poke_probability ?? 0.01) * 100).toFixed(8));
+    const count = Number(value.super_poke_times ?? 5);
+    if (seconds < 0 || seconds > 86400 || !Number.isInteger(seconds)
+        || count < 2 || count > 5 || !Number.isInteger(count) || chance < 0 || chance > 100)
+      return "请检查彩蛋的概率、次数和间隔。";
+    const when = value.super_poke_back_only_enabled ? "决定回戳时" : "同时回复文字和回戳时";
+    if (!value.enabled) return "先开启戳一戳回应。关闭期间保留彩蛋设置。";
+    if (!value.trigger_probability || !value.back_probability || !chance)
+      return "回复、回戳或彩蛋概率为 0 时，彩蛋不会触发。";
+    if (value.back_times >= count) return "常规回戳次数已达到彩蛋次数，保持原次数。";
+    return when + "有 " + chance + "% 的机会共戳 " + count + " 下。同一会话间隔 1 分钟。"
+      + (seconds > 60 ? "同一个人间隔 " + interval + "。" : "");
+  }
+  function renderPoke() {
+    const value = state.poke;
+    if (state.loading && !value) return '<p class="host-options-empty" role="status">正在读取戳一戳回应设置…</p>';
+    if (!value) return `<div class="host-options-empty" role="status"><p>${esc(state.error || "戳一戳回应设置暂时不可用。")}</p>
+      <button type="button" class="button small" data-host-reload>重新读取</button></div>`;
+    const replies = value.replies.map(esc).join("\n");
+    const responseMode = POKE_RESPONSE_MODE_OPTIONS.some(([val]) => val === value.poke_response_mode)
+      ? value.poke_response_mode : "independent";
+    const decisionEngine = POKE_DECISION_ENGINE_OPTIONS.some(([val]) => val === value.poke_decision_engine)
+      ? value.poke_decision_engine : "auto_jev";
+    return `<section id="pokePolicySection" class="host-options-panel" aria-label="收到戳一戳回应">
+      <header class="host-options-heading"><div><h3>收到戳一戳</h3>
+        <p>仅响应已配置目标发给当前 Bot 的 OneBot 戳一戳。保存后立即生效。</p></div></header>
+      <aside class="laya-hub-jump-banner is-compact" role="note" aria-label="Laya 决策控制中心入口"><span class="laya-hub-jump-copy"><span>所有 Laya / JEV 开关（含戳一戳决策与 QQ 回复前表情）现已汇总至「决策 → Laya 控制中心」，可一键统调</span></span><button type="button" class="laya-hub-jump-btn" data-laya-hub-jump data-go="manage" data-manage="decision" data-manage-subtab="laya" data-decision-view="laya">前往控制中心 ›</button></aside>
+      <form data-host-form="poke" novalidate>
+        <div class="host-options-row"><div class="host-options-copy"><strong>回应收到的戳一戳</strong>
+          <small>关闭后仍可单独保留下方短句和概率设置。</small></div>
+          <label class="host-options-switch"><input type="checkbox" role="switch" name="enabled" data-wb-field="enabled" ${value.enabled ? "checked" : ""}>
+            <span>${value.enabled ? "已开启" : "已关闭"}</span></label></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>戳一戳响应模式</strong>
+          <small>独立判定支持纯回戳不发文字、仅回文字、双响应或忽略；权重随机池按回复/回戳概率分配四类结果；旧模式仅在决定文字回复后再判定是否回戳。</small></div>
+          <select class="host-options-select" name="poke_response_mode" data-wb-field="poke_response_mode">${renderSelectOptions(POKE_RESPONSE_MODE_OPTIONS, responseMode)}</select></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>戳一戳智能决策引擎</strong>
+          <small>自动优先 Laya JEV 时结合当前状态与场景做四选一及流 B 前置门控（不可用时静默回退本地概率规则）；轻量 LLM 复用任务模型路由；仅概率规则全程零模型开销。</small></div>
+          <select class="host-options-select" name="poke_decision_engine" data-wb-field="poke_decision_engine">${renderSelectOptions(POKE_DECISION_ENGINE_OPTIONS, decisionEngine)}</select></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>回复概率</strong>
+          <small>决定收到戳一戳后是否发送文字回复（独立判定与权重随机池下与回戳概率相互解耦）。</small></div>
+          <label class="host-options-percent"><input type="number" name="trigger_probability" min="0" max="100" step="1"
+            inputmode="numeric" data-wb-field="trigger_probability" value="${percent(value.trigger_probability)}"><span>%</span></label></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>回戳概率</strong>
+          <small>平台支持时，按响应模式决定是否戳回去；独立判定与权重随机池下支持「仅回戳不发文字」。</small></div>
+          <label class="host-options-percent"><input type="number" name="back_probability" min="0" max="100" step="1"
+            inputmode="numeric" data-wb-field="back_probability" value="${percent(value.back_probability)}"><span>%</span></label></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>连续回戳次数</strong>
+          <small>命中回戳后连续戳回对方的次数。</small></div>
+          <input class="host-options-number" type="number" name="back_times" min="1" max="5" step="1"
+            inputmode="numeric" data-wb-field="back_times" value="${value.back_times}"></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>五连戳彩蛋</strong>
+          <small>同时命中文字回复与回戳时有小概率触发。群聊和同一发起人各有触发间隔。</small></div>
+          <label class="host-options-switch"><input type="checkbox" role="switch" name="super_poke_enabled" data-wb-field="super_poke_enabled" data-search-key="poke.super_poke_enabled" aria-label="五连戳彩蛋" ${value.super_poke_enabled ? "checked" : ""}>
+            <span>${value.super_poke_enabled ? "已开启" : "已关闭"}</span></label></div>
+        ${typeof value.super_poke_back_only_enabled === "boolean" ? `
+        <div class="host-options-row"><div class="host-options-copy"><strong>只回戳也能触发彩蛋</strong>
+          <small>开启五连戳后生效。原本只回戳时，抽中也不加文字。</small></div>
+          <label class="host-options-switch"><input type="checkbox" role="switch" name="super_poke_back_only_enabled"
+            data-wb-field="super_poke_back_only_enabled" data-search-key="poke.super_poke_back_only_enabled"
+            aria-label="只回戳也能触发彩蛋" ${value.super_poke_back_only_enabled ? "checked" : ""}>
+            <span>${value.super_poke_back_only_enabled ? "已开启" : "已关闭"}</span></label></div>` : ""}
+        ${typeof value.super_poke_trigger_mode === "string" ? `
+        <div class="host-options-row"><div class="host-options-copy"><strong>五连戳彩蛋触发方式</strong>
+          <small>Laya 语义识别会在撒娇或调皮气氛下自然触发五连戳；混合模式同时保留小概率彩蛋；仅固定概率完全按上方百分比抽取。</small></div>
+          <select class="host-options-select" name="super_poke_trigger_mode" data-wb-field="super_poke_trigger_mode" data-search-key="poke.super_poke_trigger_mode">${renderSelectOptions(SUPER_POKE_TRIGGER_MODE_OPTIONS, SUPER_POKE_TRIGGER_MODE_OPTIONS.some(([v]) => v === value.super_poke_trigger_mode) ? value.super_poke_trigger_mode : "laya_semantic")}</select></div>` : ""}
+        ${renderEggControls(value)}
+        ${renderActivePokeControls(value)}
+        <div class="host-options-row"><div class="host-options-copy"><strong>模型即兴回复</strong>
+          <small>开启后由戳一戳专用模型生成短回复，生成失败时使用预设短句。</small></div>
+          <label class="host-options-switch"><input type="checkbox" role="switch" name="model_reply_enabled" data-wb-field="model_reply_enabled" ${value.model_reply_enabled ? "checked" : ""}>
+            <span>${value.model_reply_enabled ? "已开启" : "已关闭"}</span></label></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>模型回复概率</strong>
+          <small>在已决定回应的戳一戳中，命中后使用模型生成。</small></div>
+          <label class="host-options-percent"><input type="number" name="model_reply_probability" min="0" max="100" step="1"
+            inputmode="numeric" data-wb-field="model_reply_probability" value="${percent(value.model_reply_probability)}"><span>%</span></label></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>拍一拍上下文接话</strong>
+          <small>默认关闭，仅群聊生效：拍一拍发生数秒后，模型查看最近几条群消息，有需要接的话题才回一句，否则保持安静。与上面的拍一拍回应相互独立。</small></div>
+          <label class="host-options-switch"><input type="checkbox" role="switch" name="context_reply_enabled" data-wb-field="context_reply_enabled" ${value.context_reply_enabled ? "checked" : ""}>
+            <span>${value.context_reply_enabled ? "已开启" : "已关闭"}</span></label></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>上下文接话延迟秒数</strong>
+          <small>拍一拍后等待多少秒再查看群消息。0 = 瞬时快照（立即读取，先拍后说的话来不及进入上下文）；1–30 秒 = 等待后读取。</small></div>
+          <input class="host-options-number" type="number" name="context_delay_seconds" min="0" max="30" step="1"
+            inputmode="numeric" data-wb-field="context_delay_seconds" value="${value.context_delay_seconds}"></div>
+        <label class="host-options-replies"><span><strong>可选回复</strong><small>每行一句，1–20 句；每句最多 120 字。</small></span>
+          <textarea name="replies" rows="4" maxlength="2500" data-wb-field="replies">${replies}</textarea></label>
+        <footer class="host-options-footer">${messageMarkup("poke")}
+          <button type="submit" class="button small primary" ${state.saving === "poke" ? "disabled" : ""}>${state.saving === "poke" ? "正在保存…" : "保存戳一戳设置"}</button>
+        </footer>
+      </form>
+    </section>`;
+  }
+
+  function renderForwardIntake() {
+    const value = state.forwardIntake;
+    if (state.loading && !value) return '<p class="host-options-empty" role="status">正在读取合并转发设置…</p>';
+    if (!value) return `<div class="host-options-empty" role="status"><p>${esc(state.error || "合并转发设置暂时不可用。")}</p>
+      <button type="button" class="button small" data-host-reload>重新读取</button></div>`;
+    const fields = [
+      ["max_forwards", "单条消息最大转发数", "条"],
+      ["max_nodes", "单次最多展开节点数", "个节点"],
+      ["max_depth", "最大嵌套深度", "层"],
+    ];
+    return `<section class="host-options-panel host-options-panel-forwards" aria-label="合并转发全局解析上限">
+      <header class="host-options-heading">
+        <div>
+          <span class="host-options-eyebrow">全局解析上限</span>
+          <h3>合并转发理解</h3>
+          <p>保护上下文长度与解析耗时；以下数值对所有会话统一生效，保存后应用于下一条合并转发消息。</p>
+        </div>
+        <span class="host-options-scope-badge">全局设置 · 立即生效</span>
+      </header>
+      <form data-host-form="forward_intake" novalidate>
+        <div class="host-options-metrics-grid">
+          ${fields.map(([name, title, unit]) => `<label class="host-options-metric-field">
+            <span class="host-options-copy"><strong>${title}</strong><small>范围 1–${state.forwardBounds[name]} ${unit}</small></span>
+            <span class="host-options-unit-input">
+              <input class="host-options-number" type="number" name="${name}" min="1" max="${state.forwardBounds[name]}"
+                step="1" inputmode="numeric" data-wb-field="${name}" value="${value[name]}">
+              <span class="host-options-unit">${unit}</span>
+            </span>
+          </label>`).join("")}
+        </div>
+        <div class="host-options-row host-options-row-switch"><div class="host-options-copy"><strong>展开嵌套合并转发</strong>
+          <small>关闭时保留未展开提示，不读取内部节点。</small></div>
+          <label class="host-options-switch"><input type="checkbox" role="switch" name="parse_nested" data-wb-field="parse_nested" ${value.parse_nested ? "checked" : ""}>
+            <span>${value.parse_nested ? "已开启" : "已关闭"}</span></label></div>
+        <footer class="host-options-footer">${messageMarkup("forward_intake")}
+          <button type="submit" class="button small primary" ${state.saving === "forward_intake" ? "disabled" : ""}>
+            ${state.saving === "forward_intake" ? "正在保存…" : "保存合并转发设置"}</button>
+        </footer>
+      </form>
+    </section>`;
+  }
+
+  const QQ_REACTION_PICKER_OPTIONS = [
+    ["auto_jev", "优先 Laya 动态选表情"],
+    ["hybrid", "向量匹配 + Laya"],
+    ["embedding", "仅向量匹配"],
+    ["static", "固定表情编号"],
+  ];
+  const QQ_REACTION_SEMANTICS_OPTIONS = [
+    ["auto", "自动区分处理状态与情感"],
+    ["processing_ack", "处理中提示"],
+    ["emotional_keep", "保留情感表情"],
+  ];
+  const QQ_REACTION_CHANNEL_OPTIONS = [
+    ["group_only", "仅群聊"],
+    ["all", "群聊与私聊"],
+  ];
+  const QQ_REACTION_SCOPE_OPTIONS = [
+    ["all", "所有会话"],
+    ["companion", "仅陪伴对象"],
+  ];
+
+  function renderQqReaction() {
+    const value = state.qqPreReplyReaction;
+    if (!value) return "";
+    const selectedMode = value.picker_mode === "fixed" ? "static" : value.picker_mode;
+    const pickerOptions = QQ_REACTION_PICKER_OPTIONS.filter(([mode]) =>
+      ["auto_jev", "static", selectedMode].includes(mode) || value.supported_picker_modes?.includes(mode));
+    const pickerMode = pickerOptions.some(([mode]) => mode === selectedMode) ? selectedMode : "auto_jev";
+    const scope = value.scope === "companion" ? "companion" : "all";
+    const semantics = value.semantics_mode || "auto";
+    const channels = value.channel_scope || "group_only";
+    const emojiId = Number.isInteger(Number(value.emoji_id)) ? Number(value.emoji_id) : 212;
+    return `<section id="qqReactionPolicySection" class="host-options-panel" aria-label="QQ 消息气泡贴回应（回复前）">
+      <header class="host-options-heading"><div><h3>QQ 消息气泡贴回应（回复前）</h3>
+        <p>NapCat / OneBot v11 确认进入回复后先在原消息上贴表情，保存后立即生效。</p></div></header>
+      <form data-host-form="qq_pre_reply_reaction" novalidate>
+        <div class="host-options-row"><div class="host-options-copy"><strong>开启回复前气泡贴表情</strong>
+          <small>关闭后回复前不再贴表情。</small></div>
+          <label class="host-options-switch"><input type="checkbox" role="switch" name="enabled" data-wb-field="enabled" ${value.enabled ? "checked" : ""}>
+            <span>${value.enabled ? "已开启" : "已关闭"}</span></label></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>贴表情用途</strong>
+          <small>处理中提示使用固定表情。情感表情贴上后会保留。</small></div>
+          <select class="host-options-select" name="semantics_mode" data-wb-field="semantics_mode">${renderSelectOptions(QQ_REACTION_SEMANTICS_OPTIONS, semantics)}</select></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>贴表情选择方式</strong>
+          <small>向量模式使用语义服务配置的向量模型。混合模式在向量服务不可用时使用 Laya。</small></div>
+          <select class="host-options-select" name="picker_mode" data-wb-field="picker_mode">${renderSelectOptions(pickerOptions, pickerMode)}</select></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>固定 / 兜底 QQ 表情编号</strong>
+          <small>常用编号有 212（托腮）和 76（赞）。</small></div>
+          <input class="host-options-number" type="number" name="emoji_id" min="0" max="1114111" step="1"
+            inputmode="numeric" data-wb-field="emoji_id" value="${emojiId}"></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>生效范围</strong>
+          <small>控制全部会话生效还是仅对陪伴对象生效。</small></div>
+          <select class="host-options-select" name="scope" data-wb-field="scope">${renderSelectOptions(QQ_REACTION_SCOPE_OPTIONS, scope)}</select></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>适用会话渠道</strong>
+          <small>部分 QQ 适配器只支持在群聊贴表情。</small></div>
+          <select class="host-options-select" name="channel_scope" data-wb-field="channel_scope">${renderSelectOptions(QQ_REACTION_CHANNEL_OPTIONS, channels)}</select></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>回复后撤回处理中表情</strong>
+          <small>发送回复后移除处理中提示。</small></div>
+          <label class="host-options-switch"><input type="checkbox" role="switch" name="clear_after_reply" data-wb-field="clear_after_reply" ${value.clear_after_reply ? "checked" : ""}>
+            <span>${value.clear_after_reply ? "已开启" : "已关闭"}</span></label></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>告知模型已贴的情感表情</strong>
+          <small>贴表情成功后，在当轮上下文中记录表情，方便模型自然接话。</small></div>
+          <label class="host-options-switch"><input type="checkbox" role="switch" name="turn_note_enabled" data-wb-field="turn_note_enabled" ${value.turn_note_enabled !== false ? "checked" : ""}>
+            <span>${value.turn_note_enabled !== false ? "已开启" : "已关闭"}</span></label></div>
+        <footer class="host-options-footer">${messageMarkup("qq_pre_reply_reaction")}
+          <button type="submit" class="button small primary" ${state.saving === "qq_pre_reply_reaction" ? "disabled" : ""}>${state.saving === "qq_pre_reply_reaction" ? "正在保存…" : "保存贴回应设置"}</button>
+        </footer>
+      </form>
+    </section>`;
+  }
+
+  function renderQqEmojiReact() {
+    const value = state.qqEmojiReact;
+    if (!value) return "";
+    const intVal = (key, fallback) => Number.isInteger(Number(value[key])) ? Number(value[key]) : fallback;
+    const maxPerTurn = intVal("max_per_turn", 0);
+    const maxPerMessage = intVal("max_per_message", 0);
+    const maxMessagesPerTurn = intVal("max_messages_per_turn", 0);
+    const rateLimit = intVal("group_rate_limit_per_min", 40);
+    const pacingMin = intVal("pacing_min_ms", 220);
+    const pacingMax = intVal("pacing_max_ms", 450);
+    const allowPrivate = Boolean(value.allow_private);
+    return `<section id="qqEmojiReactPolicySection" class="host-options-panel" aria-label="QQ 主动贴表情（工具）">
+      <header class="host-options-heading">
+        <div>
+          <span class="host-options-eyebrow">气泡互动工具</span>
+          <h3>QQ 主动贴表情（工具）</h3>
+          <p>控制角色调用 qq_emoji_react 给消息气泡贴表情的上限、防风控限频与连贴节奏；多项上限设为 0 即不限制，贴满 QQ 单条消息真实上限（约 20 枚，65001）后自动优雅收口。保存后立即生效。</p>
+        </div>
+        <span class="host-options-scope-badge">全局设置 · 立即生效</span>
+      </header>
+      <form data-host-form="qq_emoji_react" novalidate>
+        <div class="host-options-row"><div class="host-options-copy"><strong>单轮最多贴表情数</strong>
+          <small>范围 0–200；默认 0 表示不限制，随角色心意与 QQ 协议自然上限。</small></div>
+          <input class="host-options-number" type="number" name="max_per_turn" min="0" max="200" step="1"
+            inputmode="numeric" data-wb-field="max_per_turn" value="${maxPerTurn}"></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>单条消息最多贴表情数</strong>
+          <small>范围 0–50；默认 0 表示跟随 QQ 协议真实上限（约 20 枚，触发 65001 后自动收口）。</small></div>
+          <input class="host-options-number" type="number" name="max_per_message" min="0" max="50" step="1"
+            inputmode="numeric" data-wb-field="max_per_message" value="${maxPerMessage}"></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>单轮最多跨消息数</strong>
+          <small>范围 0–20；默认 0 表示不限制（自然受同群最近 12 条消息白名单约束）。</small></div>
+          <input class="host-options-number" type="number" name="max_messages_per_turn" min="0" max="20" step="1"
+            inputmode="numeric" data-wb-field="max_messages_per_turn" value="${maxMessagesPerTurn}"></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>同群每分钟防风控上限</strong>
+          <small>范围 0–240；默认 40 次/分（足够一次贴满单条消息并兼顾日常互动），0 表示关闭插件侧限频。</small></div>
+          <input class="host-options-number" type="number" name="group_rate_limit_per_min" min="0" max="240" step="1"
+            inputmode="numeric" data-wb-field="group_rate_limit_per_min" value="${rateLimit}"></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>连贴最小点击间隔（毫秒）</strong>
+          <small>范围 0–2000 ms；默认 220，长连贴（≥10 枚）自动温和退避保护账号。</small></div>
+          <input class="host-options-number" type="number" name="pacing_min_ms" min="0" max="2000" step="10"
+            inputmode="numeric" data-wb-field="pacing_min_ms" value="${pacingMin}"></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>连贴最大点击间隔（毫秒）</strong>
+          <small>范围 0–2000 ms；默认 450，须大于等于最小间隔，均设为 0 可关闭人工停顿。</small></div>
+          <input class="host-options-number" type="number" name="pacing_max_ms" min="0" max="2000" step="10"
+            inputmode="numeric" data-wb-field="pacing_max_ms" value="${pacingMax}"></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>允许私聊贴表情</strong>
+          <small>默认关闭。多数 OneBot v11 / NapCat 实现的 set_msg_emoji_like 仅支持群聊，私聊调用会触发报错；适配器支持时可按需开启。</small></div>
+          <label class="host-options-switch"><input type="checkbox" role="switch" name="allow_private" data-wb-field="allow_private" ${allowPrivate ? "checked" : ""}>
+            <span>${allowPrivate ? "已开启" : "已关闭"}</span></label></div>
+        <footer class="host-options-footer">${messageMarkup("qq_emoji_react")}
+          <button type="submit" class="button small primary" ${state.saving === "qq_emoji_react" ? "disabled" : ""}>${state.saving === "qq_emoji_react" ? "正在保存…" : "保存主动贴表情设置"}</button>
+        </footer>
+      </form>
+    </section>`;
+  }
+
+  function renderGroupToolBudget() {
+    const value = state.groupToolBudget;
+    if (state.loading && !value) return '<p class="host-options-empty" role="status">正在读取群聊工具步数设置…</p>';
+    if (!value) return `<div class="host-options-empty" role="status"><p>${esc(state.error || "群聊工具步数设置暂时不可用。")}</p>
+      <button type="button" class="button small" data-host-reload>重新读取</button></div>`;
+    const maxSteps = Number.isInteger(Number(state.groupToolBudgetBounds?.max_steps))
+      ? Number(state.groupToolBudgetBounds.max_steps) : 256;
+    const current = Number.isInteger(Number(value.group_max_tool_steps)) ? Number(value.group_max_tool_steps) : 0;
+    return `<section id="groupToolBudgetSection" class="host-options-panel" aria-label="群聊单轮工具步数上限">
+      <header class="host-options-heading">
+        <div>
+          <span class="host-options-eyebrow">群聊运行保护</span>
+          <h3>群聊单轮工具步数上限</h3>
+          <p>可选限制群聊单轮最多执行几轮工具调用，避免单次问答反复查工具长时间占用群聊队列。私聊与后台子代理不受此项影响。</p>
+        </div>
+        <span class="host-options-scope-badge">全局设置 · 下轮生效</span>
+      </header>
+      <form data-host-form="group_tool_budget" novalidate>
+        <div class="host-options-row">
+          <div class="host-options-copy">
+            <strong>群聊单轮工具步数上限</strong>
+            <small>默认 0（跟随 AstrBot 全局上限，不额外限制）；填写 1–${maxSteps} 时仅对群聊普通回复生效，达到上限后自动引导模型直接收敛作答。</small>
+          </div>
+          <span class="host-options-unit-input">
+            <input class="host-options-number" type="number" name="group_max_tool_steps" min="0" max="${maxSteps}"
+              step="1" inputmode="numeric" data-wb-field="group_max_tool_steps" value="${current}">
+            <span class="host-options-unit">步</span>
+          </span>
+        </div>
+        <footer class="host-options-footer">${messageMarkup("group_tool_budget")}
+          <button type="submit" class="button small primary" ${state.saving === "group_tool_budget" ? "disabled" : ""}>
+            ${state.saving === "group_tool_budget" ? "正在保存…" : "保存群聊步数上限"}</button>
+        </footer>
+      </form>
+    </section>`;
+  }
+
+  function paint() {
+    for (const root of state.roots) {
+      if (!root) continue;
+      if (root.id === "voiceReplyPolicyWorkspace") root.innerHTML = renderVoice();
+      if (root.id === "pokePolicyWorkspace") root.innerHTML = renderPoke() + renderQqReaction() + renderQqEmojiReact();
+      if (root.id === "forwardIntakeWorkspace") root.innerHTML = renderForwardIntake();
+      if (root.id === "groupToolBudgetWorkspace") root.innerHTML = renderGroupToolBudget();
+    }
+  }
+
+  function adopt(value) {
+    state.voice = value.voice_reply || null;
+    state.poke = value.poke || null;
+    state.qqPreReplyReaction = value.qq_pre_reply_reaction || null;
+    state.qqEmojiReact = value.qq_emoji_react || null;
+    state.forwardIntake = value.forward_intake || null;
+    state.forwardBounds = value.forward_bounds || {};
+    state.groupToolBudget = value.group_tool_budget || null;
+    state.groupToolBudgetBounds = value.group_tool_budget_bounds || {max_steps: 256};
+    state.editTokens = value.edit_tokens || {};
+    state.applyModes = value.apply_modes || {};
+    onStatus?.(state);
+  }
+
+  async function read() {
+    const ticket = ++state.generation;
+    state.loading = true;state.error = "";paint();
+    try {
+      const value = await api("GET", "host-options");
+      if (ticket !== state.generation) return;
+      adopt(value);
+    } catch (error) {
+      if (ticket !== state.generation) return;
+      const code = error.code || error.message;
+      state.error = errors[code] || (error.code ? errors.host_options_unavailable : error.message)
+        || errors.host_options_unavailable;
+      state.voice = null;state.poke = null;state.qqPreReplyReaction = null;state.qqEmojiReact = null;state.forwardIntake = null;state.groupToolBudget = null;
+    } finally {
+      if (ticket === state.generation) {state.loading = false;paint();}
+    }
+  }
+
+  const formElement = (form, name) => form.querySelector(`[name="${name}"]`);
+  function fraction(form, name, inheritName = "") {
+    if (inheritName && formElement(form, inheritName)?.checked) return -1;
+    const raw = formElement(form, name)?.value ?? "";
+    const value = Number(raw);
+    if (!Number.isFinite(value) || value < 0 || value > 100 || raw.trim() === "")
+      throw new Error("概率请填写 0 到 100 之间的整数。");
+    if (!Number.isInteger(value)) throw new Error("概率请填写整数百分比。");
+    return value / 100;
+  }
+
+  async function save(group, form) {
+    if (!state.editTokens[group] || state.saving) return;
+    let changes;
+    try {
+      if (group === "voice") {
+        changes = {enabled: !!formElement(form, "enabled")?.checked,
+          singsing_enabled: !!formElement(form, "singsing_enabled")?.checked,
+          probability: fraction(form, "probability"),
+          private_probability: fraction(form, "private_probability", "private_probability_inherit"),
+          group_probability: fraction(form, "group_probability", "group_probability_inherit")};
+      } else if (group === "poke") {
+        const replies = String(formElement(form, "replies")?.value || "").split(/\r?\n/).map(item => item.trim()).filter(Boolean);
+        if (replies.length < 1 || replies.length > 20 || replies.some(item => item.length > 120))
+          throw new Error("请填写 1 到 20 句回复，每句不超过 120 字。");
+        const backTimesRaw = String(formElement(form, "back_times")?.value ?? "");
+        const backTimes = Number(backTimesRaw);
+        if (!Number.isInteger(backTimes) || backTimes < 1 || backTimes > 5)
+          throw new Error("连续回戳次数请输入 1 到 5 之间的整数。");
+        const delayRaw = String(formElement(form, "context_delay_seconds")?.value ?? "");
+        const delaySeconds = Number(delayRaw);
+        if (!Number.isInteger(delaySeconds) || delaySeconds < 0 || delaySeconds > 30)
+          throw new Error("上下文接话延迟请输入 0 到 30 之间的整数。");
+        const modeControl = formElement(form, "poke_response_mode");
+        const engineControl = formElement(form, "poke_decision_engine");
+        changes = {enabled: !!formElement(form, "enabled")?.checked,
+          trigger_probability: fraction(form, "trigger_probability"),
+          back_probability: fraction(form, "back_probability"), back_times: backTimes,
+          model_reply_enabled: !!formElement(form, "model_reply_enabled")?.checked,
+          model_reply_probability: fraction(form, "model_reply_probability"), replies,
+          context_reply_enabled: !!formElement(form, "context_reply_enabled")?.checked,
+          context_delay_seconds: delaySeconds};
+        const superPokeControl = formElement(form, "super_poke_enabled");
+        if (superPokeControl) changes.super_poke_enabled = superPokeControl.checked;
+        if (modeControl) {
+          const responseMode = String(modeControl.value || "").trim();
+          if (!POKE_RESPONSE_MODE_OPTIONS.some(([val]) => val === responseMode))
+            throw new Error("请选择有效的戳一戳响应模式。");
+          changes.poke_response_mode = responseMode;
+        }
+        if (engineControl) {
+          const decisionEngine = String(engineControl.value || "").trim();
+          if (!POKE_DECISION_ENGINE_OPTIONS.some(([val]) => val === decisionEngine))
+            throw new Error("请选择有效的戳一戳智能决策引擎。");
+          changes.poke_decision_engine = decisionEngine;
+        }
+        const triggerModeControl = formElement(form, "super_poke_trigger_mode");
+        if (triggerModeControl) {
+          const triggerMode = String(triggerModeControl.value || "").trim();
+          if (!SUPER_POKE_TRIGGER_MODE_OPTIONS.some(([val]) => val === triggerMode))
+            throw new Error("请选择有效的五连戳彩蛋触发方式。");
+          changes.super_poke_trigger_mode = triggerMode;
+        }
+        for (const [key, label, low, high, unit] of activePokeFields) {
+          const field = formElement(form, key);
+          if (!field) continue;
+          const value = Number(field.value);
+          if (!String(field.value ?? "").trim() || !Number.isInteger(value) || value < low || value > high) {
+            field.focus?.();
+            throw new Error(`${label}请填写 ${low} 到 ${high} ${unit}之间的整数。`);
+          }
+          changes[key] = value;
+        }
+        if (Number.isInteger(changes.poke_pacing_min_ms) && Number.isInteger(changes.poke_pacing_max_ms)
+            && changes.poke_pacing_min_ms > changes.poke_pacing_max_ms) {
+          throw new Error("连戳最小节拍不能大于最大节拍。");
+        }
+      } else if (group === "qq_pre_reply_reaction") {
+        const emojiRaw = String(formElement(form, "emoji_id")?.value ?? "");
+        const emojiId = Number(emojiRaw);
+        if (!emojiRaw.trim() || !Number.isInteger(emojiId) || emojiId < 0 || emojiId > 0x10FFFF)
+          throw new Error("QQ 表情编号请输入 0 到 1114111 之间的整数。");
+        const pickerMode = String(formElement(form, "picker_mode")?.value || "auto_jev").trim();
+        if (!QQ_REACTION_PICKER_OPTIONS.some(([mode]) => mode === pickerMode))
+          throw new Error("请选择有效的贴表情选择方式。");
+        const scope = String(formElement(form, "scope")?.value || "all").trim();
+        if (!["all", "companion"].includes(scope))
+          throw new Error("请选择有效的生效范围。");
+        const semantics = String(formElement(form, "semantics_mode")?.value || "auto");
+        const channels = String(formElement(form, "channel_scope")?.value || "group_only");
+        if (!QQ_REACTION_SEMANTICS_OPTIONS.some(([mode]) => mode === semantics)
+            || !QQ_REACTION_CHANNEL_OPTIONS.some(([mode]) => mode === channels))
+          throw new Error("请选择有效的贴表情用途和会话渠道。");
+        changes = {
+          enabled: !!formElement(form, "enabled")?.checked,
+          picker_mode: pickerMode,
+          emoji_id: emojiId,
+          scope,
+          semantics_mode: semantics,
+          channel_scope: channels,
+          clear_after_reply: !!formElement(form, "clear_after_reply")?.checked,
+          turn_note_enabled: formElement(form, "turn_note_enabled")?.checked !== false,
+        };
+      } else if (group === "qq_emoji_react") {
+        const bounds = [
+          ["max_per_turn", "单轮最多贴表情数", 0, 200],
+          ["max_per_message", "单条消息最多贴表情数", 0, 50],
+          ["max_messages_per_turn", "单轮最多跨消息数", 0, 20],
+          ["group_rate_limit_per_min", "同群每分钟防风控上限", 0, 240],
+          ["pacing_min_ms", "连贴最小点击间隔", 0, 2000],
+          ["pacing_max_ms", "连贴最大点击间隔", 0, 2000],
+        ];
+        changes = {};
+        for (const [name, label, low, high] of bounds) {
+          const raw = String(formElement(form, name)?.value ?? "").trim();
+          const num = Number(raw);
+          if (!raw || !Number.isInteger(num) || num < low || num > high)
+            throw new Error(`${label}请输入 ${low} 到 ${high} 之间的整数。`);
+          changes[name] = num;
+        }
+        if (changes.pacing_min_ms > changes.pacing_max_ms)
+          throw new Error("连贴最小点击间隔不能大于最大点击间隔。");
+        changes.allow_private = !!formElement(form, "allow_private")?.checked;
+      } else if (group === "group_tool_budget") {
+        const maxSteps = Number.isInteger(Number(state.groupToolBudgetBounds?.max_steps))
+          ? Number(state.groupToolBudgetBounds.max_steps) : 256;
+        const raw = String(formElement(form, "group_max_tool_steps")?.value ?? "").trim();
+        const value = raw === "" ? NaN : Number(raw);
+        if (!Number.isInteger(value) || value < 0 || value > maxSteps)
+          throw new Error(`群聊单轮工具步数上限请输入 0 到 ${maxSteps} 之间的整数（0 表示跟随全局上限）。`);
+        changes = {group_max_tool_steps: value};
+      } else {
+        changes = {};
+        const labels = {max_forwards: "每条消息中的转发数", max_nodes: "节点数", max_depth: "嵌套深度"};
+        for (const name of ["max_forwards", "max_nodes", "max_depth"]) {
+          const raw = String(formElement(form, name)?.value ?? "");
+          const value = Number(raw);
+          if (!Number.isInteger(value) || value < 1 || value > state.forwardBounds[name])
+            throw new Error(`${labels[name]}请输入 1 到 ${state.forwardBounds[name]} 之间的整数。`);
+          changes[name] = value;
+        }
+        changes.parse_nested = !!formElement(form, "parse_nested")?.checked;
+      }
+    } catch (error) {
+      const message = form.querySelector("[data-host-options-message]");
+      if (message) {message.textContent = error.message;message.hidden = false;}
+      return;
+    }
+
+    state.saving = group;
+    const button = form.querySelector('button[type="submit"]');
+    const message = form.querySelector("[data-host-options-message]");
+    if (button) {button.disabled = true;button.textContent = "正在保存…";}
+    if (message) {message.textContent = "";message.hidden = true;}
+    let saved = false;
+    try {
+      const value = await api("POST", `host-options/${group}`, {edit_token: state.editTokens[group], changes});
+      adopt(value);
+      state.notices[group] = group === "voice" ? "已保存。插件重启后应用到新回复。"
+        : group === "poke" ? "已保存，收到戳一戳的回应设置已生效。"
+          : group === "qq_pre_reply_reaction" ? "已保存，QQ 消息气泡贴回应设置已生效。"
+            : group === "qq_emoji_react" ? "已保存，QQ 主动贴表情设置已立即生效。"
+              : group === "group_tool_budget" ? "已保存，群聊单轮工具步数上限将于下一条群消息生效。" : "已保存";
+      saved = true;
+    } catch (error) {
+      const code = error.code || error.message;
+      const text = errors[code] || error.message || errors.host_options_save_failed;
+      if (message) {message.textContent = text + (code === "host_options_conflict" ? " 请先重新读取。" : "");message.hidden = false;}
+    } finally {
+      state.saving = "";
+      if (saved) paint();
+      else if (button) {button.disabled = false;button.textContent = group === "voice" ? "保存语音默认值"
+        : group === "poke" ? "保存戳一戳设置"
+          : group === "qq_pre_reply_reaction" ? "保存贴回应设置"
+            : group === "qq_emoji_react" ? "保存主动贴表情设置"
+              : group === "group_tool_budget" ? "保存群聊步数上限" : "保存合并转发设置";}
+    }
+  }
+
+  function onChange(event) {
+    const toggle = event.target?.closest?.(".host-options-switch input[type=\"checkbox\"]");
+    if (toggle) {
+      const labelSpan = toggle.parentElement?.querySelector?.("span");
+      if (labelSpan) labelSpan.textContent = toggle.checked ? "已开启" : "已关闭";
+    }
+    const input = event.target?.closest?.("[data-inherit-field]");
+    if (!input) return;
+    const field = input.dataset.inheritField;
+    const root = input.closest("[data-host-options-root]");
+    const wrapper = root?.querySelector(`[data-value-field="${field}"]`);
+    const number = wrapper?.querySelector("input");
+    if (wrapper) wrapper.hidden = input.checked;
+    if (number) number.disabled = input.checked;
+  }
+
+  function onSubmit(event) {
+    const form = event.target?.closest?.("form[data-host-form]");
+    if (!form) return;
+    event.preventDefault();
+    const ancestorDetails = form.closest?.("details[data-collapsible-id]");
+    if (ancestorDetails) window.CompanionCollapsibleState?.syncElement?.(ancestorDetails);
+    void save(form.dataset.hostForm, form);
+  }
+
+  function onClick(event) {
+    if (event.target?.closest?.("[data-host-reload]")) {
+      event.preventDefault();void read();
+    }
+  }
+
+  function unmount() {
+    state.generation += 1;
+    for (const [root, type, handler] of listeners) root.removeEventListener(type, handler);
+    listeners = [];state.roots = [];
+    onStatus = null;
+  }
+
+  function mount({voiceRoot = null, pokeRoot = null, forwardRoot = null, groupToolBudgetRoot = null, onStatus: statusCallback = null} = {}) {
+    unmount();
+    onStatus = typeof statusCallback === "function" ? statusCallback : null;
+    state.roots = [voiceRoot, pokeRoot, forwardRoot, groupToolBudgetRoot].filter(Boolean);
+    for (const root of state.roots) {
+      root.dataset.hostOptionsRoot = "";
+      for (const [type, handler] of [["change", onChange], ["submit", onSubmit], ["click", onClick]]) {
+        root.addEventListener(type, handler);listeners.push([root, type, handler]);
+      }
+    }
+    void read();
+  }
+
+  function searchEntries() {
+    const voice = [
+      ["enabled", "允许语音回复", "全局总开关", ["TTS", "语音总开关"]],
+      ["singsing_enabled", "普通回复自主唱歌", "语音默认值", ["SingSing", "语音", "唱歌"]],
+      ["probability", "基础触发概率", "语音默认值", ["TTS", "默认概率"]],
+      ["private_probability", "私聊默认概率", "语音默认值", ["TTS", "私聊覆盖"]],
+      ["group_probability", "群聊默认概率", "语音默认值", ["TTS", "群聊覆盖"]],
+    ].map(([field, label, sectionTitle, aliases]) => ({group: "voice_reply", groupTitle: "语音默认值",
+      field, label, help: "", section: "defaults", sectionTitle, sectionCount: 1, aliases}));
+    const poke = [
+      ["enabled", "回应收到的戳一戳", "收到戳一戳", ["戳一戳", "戳戳"]],
+      ["poke_response_mode", "戳一戳响应模式", "收到戳一戳", ["独立判定回复与回戳", "权重随机池", "仅回复后再回戳", "纯回戳", "只回戳", "解耦", "拍一拍"]],
+      ["poke_decision_engine", "戳一戳智能决策引擎", "收到戳一戳", ["自动优先 Laya JEV", "轻量 LLM 辅助", "仅概率规则", "Laya", "JEV", "智能门控", "流B门控", "拍一拍"]],
+      ["trigger_probability", "回复概率", "收到戳一戳", ["回应概率", "戳一戳"]],
+      ["back_probability", "回戳概率", "收到戳一戳", ["戳一戳", "纯回戳", "反戳"]],
+      ["back_times", "连续回戳次数", "收到戳一戳", ["连戳", "回戳次数"]],
+      ["super_poke_enabled", "五连戳彩蛋", "收到戳一戳", ["五连戳", "五连戳彩蛋", "彩蛋", "超级戳一戳", "连戳彩蛋", "super_poke_enabled", "poke.super_poke_enabled"]],
+      ["super_poke_trigger_mode", "五连戳彩蛋触发方式", "收到戳一戳", ["五连戳语义触发", "彩蛋触发方式", "Laya语义五连戳", "laya_semantic", "super_poke_trigger_mode", "poke.super_poke_trigger_mode"]],
+      ...eggFields.map(([key, label]) => [key, label, "收到戳一戳", ["五连戳", "连戳彩蛋", "poke." + key]]),
+      ...activePokeFields.map(([key, label]) => [key, label, "收到戳一戳", ["主动连戳", "主动戳一戳", "连戳节拍", key, "poke." + key]]),
+      ["super_poke_back_only_enabled", "只回戳也能触发彩蛋", "收到戳一戳", ["五连戳", "只回戳", "纯回戳", "连戳彩蛋"]],
+      ["model_reply_enabled", "模型即兴回复", "收到戳一戳", ["模型", "即兴回复"]],
+      ["model_reply_probability", "模型回复概率", "收到戳一戳", ["模型", "即兴回复"]],
+      ["context_reply_enabled", "拍一拍上下文接话", "收到戳一戳", ["拍一拍", "戳一戳", "群聊接话", "上下文"]],
+      ["context_delay_seconds", "上下文接话延迟秒数", "收到戳一戳", ["拍一拍", "戳一戳", "延迟", "群聊接话"]],
+      ["replies", "可选回复", "收到戳一戳", ["戳戳文案", "预设短句"]],
+    ].map(([field, label, sectionTitle, aliases]) => ({group: "poke", groupTitle: "平台动作",
+      field, label, help: "", section: "received", sectionTitle, sectionCount: 1, aliases}));
+    const forward = [
+      ["max_forwards", "每条消息中的转发数", "每次摄取的数量上限", ["合并转发", "上限"]],
+      ["max_nodes", "单次最多展开节点数", "转发节点上限", ["合并转发", "节点", "300"]],
+      ["max_depth", "嵌套深度", "转发嵌套层数", ["合并转发", "深度"]],
+      ["parse_nested", "展开嵌套合并转发", "关闭时保留未展开提示", ["嵌套", "开关"]],
+    ].map(([field, label, sectionTitle, aliases]) => ({group: "forward_intake", groupTitle: "合并转发理解",
+      field, label, help: "", section: "intake", sectionTitle, sectionCount: 1, aliases}));
+    const groupToolBudget = [
+      ["group_max_tool_steps", "群聊单轮工具步数上限", "群聊运行保护",
+        ["群聊工具步数", "群聊步数上限", "工具步数上限", "群聊工具上限", "防死循环", "group_max_tool_steps"]],
+    ].map(([field, label, sectionTitle, aliases]) => ({group: "group_tool_budget", groupTitle: "群聊单轮工具步数上限",
+      field, label, help: "默认 0 跟随 AstrBot 全局上限；>0 仅限制群聊单轮工具步数，不影响私聊与子代理。",
+      section: "tempo", sectionTitle, sectionCount: 1, aliases}));
+    return [...voice, ...poke, ...forward, ...groupToolBudget];
+  }
+
+  return {mount, unmount, searchEntries, get state() {return state;}};
+})();

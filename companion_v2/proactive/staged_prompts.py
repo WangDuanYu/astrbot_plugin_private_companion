@@ -1,0 +1,281 @@
+"""Short planning and writing contracts for optional two-call proactive contact."""
+
+from dataclasses import replace
+import json
+
+from companion_v2.system_prompts.background_rules import (
+    CONTACT_PLAN_GUIDANCE, CONTACT_PLAN_FORMAT, CONTACT_WRITE_GUIDANCE, CONTACT_WRITE_FORMAT,
+    CONTACT_EVIDENCE,
+)
+from companion_v2.conversation.context_budgets import (
+    HARD_CAP_PROACTIVE_PLAN_ITEMS,
+    HARD_CAP_PROACTIVE_WRITE_ITEMS,
+    clamp_budget,
+)
+from companion_v2.conversation.foreground import PromptMaterial, SealedForegroundContext
+from companion_v2.conversation.style_context import EXPRESSION_STYLE_INSTRUCTION
+
+from .afterglow import PROACTIVE_SHARED_SYSTEM_INSTRUCTION, UNANSWERED_AFTERGLOW_INSTRUCTION, is_unanswered_afterglow
+from .cadence import CADENCE_INSTRUCTION
+from .configuration import GROUP
+from . import rhythm
+from .official_alert_events import SOURCE_OWNER as OFFICIAL_ALERT_SOURCE_OWNER
+from .prompt_templates import effective_template
+from .prompts import (CONTACT_SELF_CHECK_INSTRUCTION, CROSS_TIMEZONE_INSTRUCTION, DIAGNOSTIC_PRESENTATION_INSTRUCTION,
+                      FOLLOW_USER_TIMEZONE_INSTRUCTION, GENERATED_IMAGE_INSTRUCTION, GREETING_INSTRUCTION,
+                      INSOMNIA_GREETING_INSTRUCTION,
+                      ORIGIN_INSTRUCTIONS, PURPOSE_INSTRUCTIONS, SKIP_REASONS,
+                      SOURCE_ORIGINS, TOPIC_CONTINUITY_INSTRUCTION, coerce_contact_decision_data,
+                      extract_proactive_self_check,
+                      normalize_contact_decision_data, parse_contact_json_object, resolve_purpose_guidance,
+                      split_proactive_role_instruction)
+
+
+HISTORY_PURPOSES = frozenset({"recent_private_dialogue", "dedup_candidate",
+                              "confirmed_background_message", "last_confirmed_reply",
+                              "confirmed_reply_context"})
+
+ALERT_SCOPE_INSTRUCTION = ("官方预警只在通告原文明确覆盖配置城市全市或明确列出目标镇街，且没有排除目标时才能联系。"
+    "仅有经纬度、级别或模糊的部分地区描述不证明覆盖。写作时从标题或正文摘录连续原文到 coverage_quote，"
+    "并输出 coverage=covered；证据不支持时不得编造覆盖结论。")
+WRITE_REACTION_INSTRUCTION = ("若图库表情能自然传达这次分享的语气或情绪，可增加 reaction_intent，"
+    "说明想表达的画面、动作和语境；这只是检索意图，不代表图片已选中或发送。")
+WRITE_POKE_INSTRUCTION = ("只有轻轻戳一下比直接开口自然时，才增加 poke_intent:true；"
+    "不要声称动作已经执行。")
+
+
+def _diagnostic_guidance(job, *, writing):
+    if not job.administrator_test:
+        return ""
+    diagnostic = (job.diagnostic_origin or {}).get("_diagnostic") or {}
+    if diagnostic.get("route_id") == "synthetic_event":
+        instruction = ("这是管理员确认的合成情境演练。contact_intent.thought 是本轮已知的情境前提，"
+            "可以据此规划和表达，但不代表真实用户输入、外部来源或已经发生的事实；"
+            "不要补造前提以外的经历。不要只因没有真实聊天或来源而跳过。")
+    elif job.diagnostic_source_backed:
+        instruction = ("这是管理员确认的真实来源投递测试。只依据本轮已核验来源，"
+            "没有自然内容时可以跳过；不要为了通过测试改写成空泛问候或编造事实。")
+    else:
+        instruction = ("这是管理员确认的投递测试，不评估生产场景是否适合主动联系。"
+            "没有聊天历史或真实事件不是跳过理由；围绕所选目的带来角色自己的念头，"
+            "除人格边界或安全要求不合适外选择 send，不补造共同经历。")
+    if job.diagnostic_image_intent:
+        instruction += ("本轮还需验收授权图库的主动图片投递；除人格边界或安全要求不合适外选择 send。"
+            "正文必须独立完整，图片由程序检索，不声称图片已经发送。")
+    if getattr(job, "diagnostic_generated_image", False):
+        instruction += ("本轮是日常静物创作分享，绘图主题由程序提供；正文独立成立，不声称已生成或发送。"
+            "除角色边界不合适外选择 send。")
+    if writing:
+        instruction += DIAGNOSTIC_PRESENTATION_INSTRUCTION
+    return instruction
+
+
+def _source_guidance(job, records):
+    origin = job.automatic_origin or job.diagnostic_origin or {}
+    keys = set(origin) if isinstance(origin, dict) else set()
+    keys.update(SOURCE_ORIGINS.get(record.reference.owner) for record in records)
+    return "\n".join(ORIGIN_INSTRUCTIONS[key] for key in ORIGIN_INSTRUCTIONS if key in keys)
+
+
+def _compact_materials(base, *, history_count, hard_cap=HARD_CAP_PROACTIVE_WRITE_ITEMS):
+    materials = base.context.materials
+    history = [item for item in materials if item.purpose in HISTORY_PURPOSES]
+    other = [item for item in materials if item.purpose not in HISTORY_PURPOSES]
+    effective_count = clamp_budget(history_count, hard_cap=hard_cap, default=0)
+    if not effective_count:
+        return tuple(other)
+    selected = history[-effective_count:]
+    # Keep the latest user exchange if newer assistant sends fill the budget.
+    for item in reversed(history):
+        if item.purpose != "recent_private_dialogue":
+            continue
+        dialogue = json.loads(item.payload)
+        if any(message.get("role") == "user" for message in dialogue.get("messages", (dialogue,))):
+            if item not in selected:
+                selected = [item, *selected[1:]]
+            break
+    return (*other, *selected)
+
+
+def plan_request_for(base, job, records, *, preferences=None, prompt_overrides=None, history_count=3):
+    overrides = prompt_overrides or {}
+    official_alert = any(record.reference.owner == OFFICIAL_ALERT_SOURCE_OWNER for record in records)
+    _guidance_mode, purpose_instruction, _ = resolve_purpose_guidance(
+        getattr(preferences, "values", None), job.intent.purpose,
+    )
+    plan_guidance = "\n".join(filter(None, (
+        overrides.get("contact_plan", CONTACT_PLAN_GUIDANCE).strip(),
+        CONTACT_EVIDENCE,
+        CONTACT_PLAN_FORMAT,
+        overrides.get("contact_continuity", TOPIC_CONTINUITY_INSTRUCTION),
+    )))
+    _, role_expression_suffix = split_proactive_role_instruction(getattr(job, "role_instruction", ""))
+    cross_tz = (
+        CROSS_TIMEZONE_INSTRUCTION if CROSS_TIMEZONE_INSTRUCTION in (base.user_instruction or "") else (
+            FOLLOW_USER_TIMEZONE_INSTRUCTION if FOLLOW_USER_TIMEZONE_INSTRUCTION in (base.user_instruction or "") else ""
+        )
+    )
+    variable_instruction = "\n".join(part for part in (
+        role_expression_suffix,
+        plan_guidance,
+        purpose_instruction,
+        UNANSWERED_AFTERGLOW_INSTRUCTION if not job.administrator_test and is_unanswered_afterglow(job.automatic_origin) else "",
+        _source_guidance(job, records),
+        cross_tz,
+        ALERT_SCOPE_INSTRUCTION if official_alert else "",
+        _diagnostic_guidance(job, writing=False),
+    ) if part)
+    return replace(base, context=SealedForegroundContext(
+        _compact_materials(base, history_count=history_count, hard_cap=HARD_CAP_PROACTIVE_PLAN_ITEMS), (), ()),
+                   instruction=PROACTIVE_SHARED_SYSTEM_INSTRUCTION, user_instruction=variable_instruction,
+                   output_format="proactive_plan")
+
+
+def plan_output(text):
+    raw_data = parse_contact_json_object(text, required_keys=("decision", "decision_confidence"))
+    allowed_keys = {"decision", "decision_confidence", "skip_reason", "angle", "facts", "avoid"}
+    if type(raw_data) is not dict or set(raw_data) - allowed_keys or raw_data.get("decision") not in ("send", "skip"):
+        raise ValueError("contact plan requires send or skip")
+    data = normalize_contact_decision_data(raw_data, required_keys=("decision", "decision_confidence"))
+    confidence = data.get("decision_confidence")
+    if type(confidence) not in (int, float) or not 0 <= confidence <= 1:
+        raise ValueError("contact plan requires bounded confidence")
+    if data["decision"] == "skip":
+        # Tolerate empty brief placeholders ("", []) alongside null emitted by
+        # strict-schema providers on skip, while rejecting non-empty brief content.
+        for key in ("angle", "facts", "avoid"):
+            if key in data:
+                val = data[key]
+                if (key == "angle" and val == "") or (key in ("facts", "avoid") and val == []):
+                    data.pop(key)
+                else:
+                    raise ValueError("skipped contact plan requires one reason")
+        if set(data) != {"decision", "decision_confidence", "skip_reason"} or data["skip_reason"] not in SKIP_REASONS:
+            raise ValueError("skipped contact plan requires one reason")
+    else:
+        if set(data) != {"decision", "decision_confidence", "angle", "facts", "avoid"}:
+            raise ValueError("sendable contact plan requires a brief")
+        if (type(data["angle"]) is not str or not 1 <= len(data["angle"].strip()) <= 500
+                or any(type(data[key]) is not list or len(data[key]) > 6
+                       or any(type(item) is not str or not item.strip() or len(item) > 300
+                              for item in data[key]) for key in ("facts", "avoid"))):
+            raise ValueError("contact brief must be short text")
+    return data
+
+
+def _material_has_cadence(materials):
+    for item in materials:
+        if item.purpose != "contact_intent":
+            continue
+        try:
+            parsed = json.loads(item.payload)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(parsed, dict) and parsed.get("cadence") is not None:
+            return True
+    return False
+
+
+def write_request_for(base, job, records, preferences, *, reactions_available, voice_available,
+                      poke_available, extra_instruction, variable_extra_instruction="",
+                      generated_images_available=False, prompt_overrides=None):
+    overrides = prompt_overrides or {}
+    brief = PromptMaterial(GROUP, "contact_brief", json.dumps(job.plan, ensure_ascii=False))
+    materials = (*_compact_materials(
+        base,
+        history_count=preferences.values.get("writing_history_material_limit", 5),
+        hard_cap=HARD_CAP_PROACTIVE_WRITE_ITEMS,
+    ), brief)
+    has_cadence = _material_has_cadence(materials)
+    news = job.intent.purpose == "news" or "news_event" in (job.automatic_origin or {})
+    greeting_event = (job.automatic_origin or {}).get("greeting_event")
+    greeting = job.intent.purpose == "greeting" or greeting_event
+    official_alert = any(record.reference.owner == OFFICIAL_ALERT_SOURCE_OWNER for record in records)
+    length = rhythm.body_chars(preferences)
+    base_length_template = effective_template(preferences.values, "length_prompt")
+    base_length = base_length_template.format(chars=length) if length and base_length_template else ""
+    news_length_template = effective_template(preferences.values, "news_length_prompt") if news else ""
+    news_length = (news_length_template.format(chars=length)
+                   if length and news_length_template and news_length_template != base_length_template else "")
+    write_guidance = "\n".join(part for part in (
+        overrides.get("contact_write", CONTACT_WRITE_GUIDANCE).strip(),
+        CONTACT_EVIDENCE,
+        CONTACT_WRITE_FORMAT,
+        effective_template(preferences.values, "expression_prompt"),
+        base_length,
+        preferences.values.get("style_prompt") or "",
+        extra_instruction,
+    ) if part)
+    _guidance_mode, purpose_instruction, _ = resolve_purpose_guidance(
+        preferences.values, job.intent.purpose,
+    )
+    _, role_expression_suffix = split_proactive_role_instruction(getattr(job, "role_instruction", ""))
+    effective_voice_available = (
+        voice_available
+        and not official_alert
+        and (job.administrator_test or job.intent.purpose not in ("news", "environment", "screen"))
+    )
+    variable_instruction = "\n".join(part for part in (
+        role_expression_suffix,
+        write_guidance,
+        purpose_instruction,
+        UNANSWERED_AFTERGLOW_INSTRUCTION if not job.administrator_test and is_unanswered_afterglow(job.automatic_origin) else "",
+        _source_guidance(job, records),
+        effective_template(preferences.values, "news_sharing_prompt") if news else "",
+        news_length,
+        overrides.get("contact_greeting", GREETING_INSTRUCTION) if greeting else "",
+        overrides.get("contact_night_greeting", INSOMNIA_GREETING_INSTRUCTION) if isinstance(greeting_event, dict)
+            and greeting_event.get("kind") == "insomnia_night" else "",
+        ALERT_SCOPE_INSTRUCTION if official_alert else "",
+        WRITE_REACTION_INSTRUCTION if reactions_available else "",
+        overrides.get("contact_image", GENERATED_IMAGE_INSTRUCTION) if generated_images_available else "",
+        ("声音更适合这句轻唤或亲近短话时可增加 voice_intent:true（可附 voice_worthy:true/false）；中文直接朗读 text，只有外语配音才增加 voice_text，"
+         "不补充新问题或事实；语音使用" +
+         {"zh": "中文", "ja": "日语", "en": "英语"}.get(getattr(job.voice_policy, "language", "zh"), "中文") +
+         "，参考长度约 " + str(preferences.values["voice_action_max_chars"]) + " 字。") if effective_voice_available else "",
+        WRITE_POKE_INSTRUCTION if poke_available else "",
+        EXPRESSION_STYLE_INSTRUCTION if any(item.purpose == "learned_style" for item in materials) else "",
+        CADENCE_INSTRUCTION if has_cadence else "",
+        variable_extra_instruction,
+        (CROSS_TIMEZONE_INSTRUCTION if CROSS_TIMEZONE_INSTRUCTION in (base.user_instruction or "") else (
+            FOLLOW_USER_TIMEZONE_INSTRUCTION if FOLLOW_USER_TIMEZONE_INSTRUCTION in (base.user_instruction or "") else ""
+        )),
+        CONTACT_SELF_CHECK_INSTRUCTION if preferences.values.get("enable_llm_proactive_persona_judge") else "",
+        _diagnostic_guidance(job, writing=True),
+        "官方预警正文还须输出 coverage=covered 与从预警原文摘录的 coverage_quote。" if official_alert else "",
+        "每次写作都只返回一个含 text 的完整 JSON 对象，续写短句也一样。长度要求只针对 text，发送决定由前一步负责。",
+    ) if part)
+    return replace(base, context=SealedForegroundContext(materials, (), ()),
+                   instruction=PROACTIVE_SHARED_SYSTEM_INSTRUCTION, user_instruction=variable_instruction,
+                   output_format="proactive_contact", response_format="json_object")
+
+
+def write_output(text, confidence, *, tolerate_minor=False):
+    raw_data = parse_contact_json_object(text, required_keys=("text",))
+    if type(raw_data) is not dict:
+        raise ValueError("contact writing requires a body without a send decision")
+    if tolerate_minor:
+        raw_decision = raw_data.get("decision")
+        if type(raw_decision) is str and raw_decision.strip().lower() == "skip":
+            raw_reason = raw_data.get("skip_reason")
+            reason_val = raw_reason.strip().lower() if type(raw_reason) is str else ""
+            skip_doc = {
+                "decision": "skip",
+                "text": "",
+                "decision_confidence": confidence,
+                "skip_reason": reason_val if reason_val in SKIP_REASONS else "other",
+            }
+            return skip_doc
+        data = coerce_contact_decision_data(raw_data, staged_write=True)
+    else:
+        allowed = {"text", "reaction_intent", "image_prompt", "voice_intent", "voice_text", "poke_intent",
+                   "visual_worthy", "visual_scene_worthy", "image_subject_mode", "voice_worthy",
+                   "coverage", "coverage_quote", "self_check"}
+        if set(raw_data) - allowed:
+            raise ValueError("contact writing requires a body without a send decision")
+        data = normalize_contact_decision_data(raw_data, required_keys=("text",))
+        if "self_check" in data and extract_proactive_self_check(data) is None:
+            raise ValueError("contact writing requires a body without a send decision")
+    if type(data.get("text")) is not str or not data["text"].strip():
+        raise ValueError("contact writing requires a body without a send decision")
+    return {"decision": "send", "decision_confidence": confidence, **data}

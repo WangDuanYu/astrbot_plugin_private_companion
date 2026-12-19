@@ -1,0 +1,268 @@
+/* 入场序列的呈现层。
+   3D 部分由 entrance.js 通过体素控制器的公开接口驱动，
+   这里只管启动幕、波纹光晕与 UI 浮现——纯 DOM，不碰 canvas。 */
+
+/* 启动幕在 body 隐藏期间独立可见。动图加载前和加载失败时保留体素小屋，
+   轻量和减少动效模式只显示静态小屋。 */
+.room-boot{
+  position:fixed;
+  inset:0;
+  /* 高过入场期间全屏的舞台（z-index:40），但仍在 dialog 的 top-layer 之下。 */
+  z-index:50;
+  display:grid;
+  place-content:center;
+  place-items:center;
+  gap:var(--sp-4);
+  grid-auto-rows:min-content;
+  visibility:visible;
+  background:var(--t-surface-soft);
+  opacity:1;
+  transition:opacity .18s ease,visibility 0s linear .18s;
+}
+:root[data-room-ready] .room-boot{
+  opacity:0;
+  visibility:hidden;
+  pointer-events:none;
+}
+.room-boot-visual{
+  position:relative;
+  display:grid;
+  place-items:center;
+  width:min(224px,65vw);
+  height:min(188px,38svh);
+}
+.room-boot-gif{
+  position:absolute;
+  width:100%;
+  height:100%;
+  object-fit:contain;
+  opacity:0;
+  transition:opacity .2s ease;
+}
+.has-boot-image .room-boot-gif{opacity:1}
+.has-boot-image .room-boot-voxel{opacity:0}
+.room-boot-voxel{
+  position:relative;
+  width:160px;
+  height:136px;
+  transition:opacity .2s ease;
+  filter:drop-shadow(0 9px 7px rgb(27 57 45 / .13));
+}
+.room-boot-voxel span{
+  position:absolute;
+  animation:room-boot-build .42s cubic-bezier(.2,.8,.3,1) backwards;
+}
+.boot-island{
+  left:4px;top:49px;width:152px;height:86px;
+  background:linear-gradient(90deg,#ad794b 50%,#84593d 50%);
+  clip-path:polygon(50% 0,100% 42%,100% 58%,50% 100%,0 58%,0 42%);
+}
+.boot-island::before,.boot-house::after,.boot-tree::before,.boot-roof::before{
+  content:"";
+  position:absolute;
+}
+.boot-island::before{
+  inset:0 0 14px;
+  background:#8eba73;
+  clip-path:polygon(50% 0,100% 50%,50% 100%,0 50%);
+}
+.room-boot-voxel .boot-tree{
+  left:34px;top:50px;width:8px;height:36px;
+  background:#85563d;
+  animation-delay:80ms;
+}
+.boot-tree::before{
+  left:-12px;bottom:9px;width:32px;height:50px;
+  background:linear-gradient(90deg,#539863 50%,#2f6d50 50%);
+  clip-path:polygon(37% 0,63% 0,63% 20%,82% 20%,82% 45%,100% 45%,100% 90%,50% 100%,0 90%,0 45%,18% 45%,18% 20%,37% 20%);
+}
+.room-boot-voxel .boot-house{
+  left:51px;top:31px;width:78px;height:80px;
+  background:linear-gradient(90deg,#ffe4ad 52%,#c9956a 52%);
+  clip-path:polygon(26% 0,100% 23%,100% 77%,52% 100%,0 76%,0 24%);
+  animation-delay:150ms;
+}
+.boot-house::after{
+  left:45px;top:38px;width:14px;height:38px;
+  background:#734e3e;
+  transform:skewY(-26deg);
+}
+.room-boot-voxel .boot-roof{
+  left:43px;top:9px;width:94px;height:64px;
+  background:#215d57;
+  clip-path:polygon(0 59%,10% 59%,10% 44%,20% 44%,20% 31%,30% 31%,30% 23%,65% 0,65% 7%,75% 7%,75% 20%,85% 20%,85% 34%,95% 34%,95% 47%,100% 47%,100% 62%,56% 100%,56% 86%,45% 86%,45% 71%,35% 71%,35% 57%,26% 57%,26% 52%,18% 64%,18% 77%,0 70%);
+  animation-delay:240ms;
+}
+.boot-roof::before{
+  inset:0;
+  background:repeating-linear-gradient(150deg,#54a28d 0 9px,#407f73 9px 13px);
+  clip-path:polygon(27% 30%,65% 0,100% 44%,100% 52%,56% 91%);
+}
+.room-boot-voxel .boot-window{
+  left:64px;top:65px;width:8px;height:8px;
+  color:#ffce62;
+  background:currentColor;
+  box-shadow:10px 0 currentColor,0 10px currentColor,10px 10px currentColor,5px 5px 0 7px #936143;
+  transform:skewY(25deg);
+  animation:room-boot-light 1.55s .44s ease-in-out infinite alternate;
+}
+@keyframes room-boot-build{
+  from{opacity:0;transform:translateY(-12px)}
+  to{opacity:1;transform:translateY(0)}
+}
+@keyframes room-boot-light{
+  from{color:#f9ac4f}
+  to{color:#fffac1;filter:drop-shadow(0 0 6px #ffcb5d)}
+}
+.room-boot-text{
+  font-size:var(--fs-body);
+  color:var(--t-text-soft);
+}
+@media (prefers-reduced-motion: reduce){
+  .room-boot,.room-boot-visual *{animation:none!important;transition:none!important}
+}
+:root:is([data-motion="low"],[data-motion="off"],[data-performance-mode="lite"]) .room-boot-voxel span{
+  animation:none;
+}
+:root[data-room-ready] .room-boot-voxel span{animation-play-state:paused}
+
+/* === 波纹 ===
+   三层同心光环从容器中心摊开，错开 160ms 出发。
+   用 scale + opacity 而不是 width/height：前者由合成器处理，不触发重排。 */
+.entrance-ripple{
+  position:absolute;inset:0;display:grid;place-items:center;
+  pointer-events:none;z-index:2;overflow:hidden;
+}
+.entrance-ripple span{
+  position:absolute;
+  width:min(38%,240px);aspect-ratio:1;border-radius:50%;
+  border:1px solid var(--t-accent);
+  opacity:0;
+  transform:scale(.12);
+  animation:entrance-ripple 1.5s cubic-bezier(.16,.72,.32,1) var(--delay,0ms) both;
+}
+/* 第二层用一次要色，三层同色会糊成一团。 */
+.entrance-ripple span:nth-child(2){border-color:var(--t-ok);border-width:2px}
+.entrance-ripple span:nth-child(3){border-color:var(--t-text-faint)}
+@keyframes entrance-ripple{
+  0%{opacity:0;transform:scale(.12)}
+  18%{opacity:.75}
+  100%{opacity:0;transform:scale(3.4)}
+}
+
+/* === 场景拉远 ===
+ * 外壳保留完整布局，只让 3D 内容框做等比缩放。
+ * 标题、家具条和提示都占着最终位置，不参与画面几何。
+ * 50vw 按真实视口定位，避免 left:50% 被页面滚动条宽度带偏。
+ */
+.is-entrance,.is-entrance *{
+  /* tokens.css 为所有元素写了 transition-duration；默认 property:all 会让
+     fixed 定位、每帧 transform 和隐藏 UI 都追着目标跑。这里只关闭过渡，
+     UI 的 keyframes 仍按自己的时间轴播放。 */
+  transition-property:none!important;
+}
+.is-entrance-pull .stage-region{position:relative;z-index:40}
+.is-entrance-pull .stage-region .room-stage{
+  overflow:visible;
+  background:transparent;
+  border-color:transparent;
+  box-shadow:none;
+}
+.is-entrance-pull .stage-region .voxel-room{
+  position:fixed;
+  inset:auto;
+  left:50vw;
+  bottom:0;
+  width:var(--entrance-w,100vw);
+  height:var(--entrance-h,100vh);
+  height:var(--entrance-h,100dvh);
+  margin:0;
+  border-radius:var(--entrance-radius,0px);
+  transform-origin:bottom center;
+  transform:
+    translateX(-50%)
+    translate(var(--entrance-tx,0px),var(--entrance-ty,0px))
+    scale(var(--entrance-scale,1));
+  z-index:40;
+  will-change:transform;
+  pointer-events:none;
+}
+.is-entrance .stage-region .voxel-room{pointer-events:none}
+
+/* === UI 浮现 ===
+ * 由实际拉远完成后的 entrance-reveal 启动，不按页面加载时间猜测。
+ * 镜头落定后导航轻移入，状态和内容面板依次上浮，
+ * 最后才出现小屋操作面；没有缩放字体或弹簧过冲。
+ * 隐藏期间仍保留所有布局空间，落场不会改变小屋的目标矩形。
+ */
+.is-entrance .rail,
+.is-entrance .shell-side,
+.is-entrance .shell-panel,
+.is-entrance .stage-region .home-environment,
+.is-entrance .stage-region .stage-role,
+.is-entrance .stage-region .stage-furniture-strip,
+.is-entrance .stage-region .stage-overlay,
+.is-entrance .stage-region .voxel-hint{
+  opacity:0;
+  pointer-events:none;
+}
+.is-entrance.entrance-reveal .rail,
+.is-entrance.entrance-reveal .shell-side,
+.is-entrance.entrance-reveal .shell-panel,
+.is-entrance.entrance-reveal .stage-region .home-environment,
+.is-entrance.entrance-reveal .stage-region .stage-role,
+.is-entrance.entrance-reveal .stage-region .stage-furniture-strip,
+.is-entrance.entrance-reveal .stage-region .stage-overlay,
+.is-entrance.entrance-reveal .stage-region .voxel-hint{
+  animation:entrance-ui var(--entrance-ui-duration,380ms) cubic-bezier(.22,1,.36,1) both;
+  animation-delay:calc(var(--entrance-ui-pause,40ms) + var(--entrance-delay,0ms));
+}
+.is-entrance .rail{--entrance-delay:0ms;--entrance-from-x:-12px;--entrance-from-y:0px}
+.is-entrance .stage-region .stage-role{--entrance-delay:40ms;--entrance-from-y:6px}
+.is-entrance .stage-region .home-environment{--entrance-delay:70ms;--entrance-from-y:4px}
+.is-entrance .shell-side{--entrance-delay:70ms;--entrance-from-x:8px;--entrance-from-y:4px}
+.is-entrance .shell-panel{--entrance-delay:100ms;--entrance-from-y:10px}
+.is-entrance .stage-region .stage-furniture-strip{--entrance-delay:130ms;--entrance-from-y:6px}
+.is-entrance .stage-region .stage-overlay,
+.is-entrance .stage-region .voxel-hint{--entrance-delay:150ms;--entrance-from-y:4px}
+@keyframes entrance-ui{
+  from{opacity:0;transform:translate3d(var(--entrance-from-x,0px),var(--entrance-from-y,10px),0)}
+  to{opacity:1;transform:translate3d(0,0,0)}
+}
+/* 动画结束后交回原有样式，不强行打开本来不可交互的提示条。 */
+.entrance-settled .rail,
+.entrance-settled .shell-side,
+.entrance-settled .shell-panel,
+.entrance-settled .stage-region .home-environment,
+.entrance-settled .stage-region .stage-role,
+.entrance-settled .stage-region .stage-furniture-strip,
+.entrance-settled .stage-region .stage-overlay,
+.entrance-settled .stage-region .voxel-hint{
+  animation:none;opacity:1;transform:none;
+}
+
+/* 减少动效时直接显示终态；JS 同样跳过拉远和等待。 */
+@media (prefers-reduced-motion:reduce){
+  .is-entrance-pull .stage-region .voxel-room{
+    position:absolute;inset:0;width:auto;height:auto;transform:none;clip-path:none;
+    border-radius:0;will-change:auto;pointer-events:auto;
+  }
+  .is-entrance-pull .stage-region .room-stage{
+    overflow:hidden;background:var(--t-surface-soft);border-color:var(--t-line);
+  }
+  .is-entrance :is(.rail,.shell-side,.shell-panel,.home-environment,.stage-role,.stage-furniture-strip,.stage-overlay,.voxel-hint){
+    animation:none;opacity:1;transform:none;
+  }
+  .is-entrance .stage-region .voxel-room{pointer-events:auto}
+}
+:root:is([data-motion="low"],[data-motion="off"]) .is-entrance-pull .stage-region .voxel-room{
+  position:absolute;inset:0;width:auto;height:auto;transform:none;clip-path:none;
+  border-radius:0;will-change:auto;pointer-events:auto;
+}
+:root:is([data-motion="low"],[data-motion="off"]) .is-entrance-pull .stage-region .room-stage{
+  overflow:hidden;background:var(--t-surface-soft);border-color:var(--t-line);
+}
+:root:is([data-motion="low"],[data-motion="off"]) .is-entrance :is(.rail,.shell-side,.shell-panel,.home-environment,.stage-role,.stage-furniture-strip,.stage-overlay,.voxel-hint){
+  animation:none;opacity:1;transform:none;
+}
+:root:is([data-motion="low"],[data-motion="off"]) .is-entrance .stage-region .voxel-room{pointer-events:auto}

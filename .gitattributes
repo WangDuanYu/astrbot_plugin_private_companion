@@ -1,0 +1,28 @@
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.svg text eol=lf
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.otf binary
+*.mp3 binary
+*.wav binary
+*.ogg binary
+*.m4a binary
+*.mp4 binary
+*.zip binary
+*.pdf binary
+docs/V1_CONFIG_BY_SEGMENT_20260925.csv binary
+pages/陪伴小屋/assets/voxel-room.js -whitespace
+*.py whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol
+
+# Keep these development files out of the source ZIP used by AstrBot Market.
+/docs/design-previews export-ignore
+/docs/V1_CONFIG_BY_SEGMENT_20260925.csv export-ignore
+/docs/V1_V2_CONFIG_VERIFIED_20260927.csv export-ignore
+/docs/V2_CONFIG_SURFACE_20260928.csv export-ignore
+/tests export-ignore
